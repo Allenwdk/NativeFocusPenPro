@@ -15,6 +15,10 @@ static NSString * const WriteUUID = @"0000FE11-AA6C-462A-964A-7F2ED5B3E512";
 static NSString * const NotifyUUID = @"0000FE12-AA6C-462A-964A-7F2ED5B3E512";
 static NSString * const PenName = @"Xiaomi Focus Pen Pro";
 static NSString * const PencilProTag = @"A2538";
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+static NSString * const BatteryServiceUUID = @"180F";
+static NSString * const BatteryLevelUUID = @"2A19";
+#endif
 #if defined(UKE_PEN_ACTIVE_INTERVAL)
 static NSString * const PenIntervalTag = @"UkeP81c";
 #else
@@ -137,6 +141,11 @@ static NSData *hostAddress(void) {
 @property(nonatomic, strong) CBCharacteristic *command;
 @property(nonatomic, strong) CBCharacteristic *notifications;
 @property(nonatomic, strong) CBCharacteristic *pnpId;
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+@property(nonatomic, strong) CBCharacteristic *batteryLevel;
+@property(nonatomic) NSInteger bleBatteryPercent;
+@property(nonatomic) NSTimeInterval nextBatteryRead;
+#endif
 #if defined(UKE_PEN_STOCK_DOCK_BRIDGE)
 @property(nonatomic, strong) UkePenDock *nativeDock;
 @property(nonatomic, strong) CBPeripheral *verifiedDockPeer;
@@ -205,6 +214,9 @@ static NSData *hostAddress(void) {
     _central = [[CBCentralManager alloc] initWithDelegate:self queue:dispatch_get_main_queue()
         options:@{CBCentralManagerOptionShowPowerAlertKey: @NO, CBManagerIsPrivilegedDaemonKey: @YES}];
     if (!_central) return nil;
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+    _bleBatteryPercent = -1;
+#endif
 #if defined(UKE_PEN_STOCK_DOCK_BRIDGE)
     _nativeDock = [UkePenDock new];
 #endif
@@ -333,6 +345,28 @@ static NSData *hostAddress(void) {
                              peer:publishDock ? dockPeer.identifier : nil];
     if (publishDock) powerPeer = dockPeer.identifier;
 #endif
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+    const BOOL connected = self.penIdentityVerified && self.activeLink &&
+        self.pen.state == CBPeripheralStateConnected;
+    BOOL dockOwned = matched && self.penIdentityVerified;
+#if defined(UKE_PEN_STOCK_DOCK_BRIDGE)
+    dockOwned |= publishDock;
+#endif
+    const BOOL needBatteryRead = self.bleBatteryPercent < 0 || !self.batteryLevel.isNotifying;
+    if (connected && self.batteryLevel && needBatteryRead &&
+        (self.batteryLevel.properties & CBCharacteristicPropertyRead) && now >= self.nextBatteryRead) {
+        self.nextBatteryRead = now + (self.bleBatteryPercent < 0 ? 5 : 60);
+        [self.pen readValueForCharacteristic:self.batteryLevel];
+    }
+    if (!dockOwned) {
+        powerPeer = connected ? self.pen.identifier : nil;
+        state.charging = 0;
+        state.percent = (int32_t)self.bleBatteryPercent;
+    } else if (connected && [powerPeer isEqual:self.pen.identifier] &&
+               (state.percent < 0 || state.percent > 100)) {
+        state.percent = (int32_t)self.bleBatteryPercent;
+    }
+#endif
     if (!powerPeer || state.percent < 0 || state.percent > 100) {
         if (self.dockPowerSource) {
             IOPSReleasePowerSource(self.dockPowerSource);
@@ -348,8 +382,16 @@ static NSData *hostAddress(void) {
     IOReturn result = source ? kIOReturnSuccess : IOPSCreatePowerSource(&source);
     if (result == kIOReturnSuccess) {
         NSMutableDictionary *details = [@{
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+            @"Type": @"Accessory Source", @"Transport Type": @"Bluetooth LE",
+            @"Name": @"Apple Pencil Pro", @"Is Present": @YES,
+            @"Accessory Category": @"Pencil", @"Model Number": PencilProTag,
+            // BatteryCenterUI selects the Pencil glyph in its Apple vendor branch.
+            @"Vendor ID Source": @1, @"Vendor ID": @0x004c, @"Product ID": @0x5081,
+#else
             @"Type": @"Accessory Source", @"Transport Type": @"Bluetooth",
             @"Name": PenName, @"Is Present": @YES,
+#endif
             @"Accessory Identifier": powerPeer.UUIDString,
             @"Current Capacity": @(state.percent), @"Max Capacity": @100,
             @"Power Source State": state.charging == 1 ? @"AC Power" : @"Battery Power",
@@ -404,6 +446,11 @@ static NSData *hostAddress(void) {
     self.command = nil;
     self.notifications = nil;
     self.pnpId = nil;
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+    self.batteryLevel = nil;
+    self.bleBatteryPercent = -1;
+    self.nextBatteryRead = 0;
+#endif
     self.penAddress = nil;
     self.nextDockAddressLookup = 0;
 #if defined(UKE_PEN_ACTIVE_INTERVAL)
@@ -579,7 +626,15 @@ static NSData *hostAddress(void) {
 #endif
     os_log(OS_LOG_DEFAULT, "UKE P81c radio connected, discovering FE10");
     [self setDeadline:6 phase:@"FE10 discovery"];
-    [peripheral discoverServices:@[[CBUUID UUIDWithString:ServiceUUID], [CBUUID UUIDWithString:@"180A"]]];
+    [self discoverPenServices];
+}
+
+- (void)discoverPenServices {
+    NSArray<CBUUID *> *services = @[[CBUUID UUIDWithString:ServiceUUID], [CBUUID UUIDWithString:@"180A"]];
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+    services = [services arrayByAddingObject:[CBUUID UUIDWithString:BatteryServiceUUID]];
+#endif
+    [self.pen discoverServices:services];
 }
 
 - (void)centralManager:(CBCentralManager *)central didUpdateConnectionParameters:(CBPeripheral *)peripheral
@@ -627,7 +682,7 @@ static NSData *hostAddress(void) {
     agent.delegate = nil;
     os_log(OS_LOG_DEFAULT, "UKE P81c dock pairing completed");
     [self setDeadline:6 phase:@"FE10 discovery"];
-    [self.pen discoverServices:@[[CBUUID UUIDWithString:ServiceUUID], [CBUUID UUIDWithString:@"180A"]]];
+    [self discoverPenServices];
 }
 
 - (void)pairingAgent:(CBPairingAgent *)agent peerDidFailToCompletePairing:(CBPeer *)peer
@@ -676,6 +731,23 @@ static NSData *hostAddress(void) {
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service
              error:(NSError *)error {
     if (peripheral != self.pen) return;
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+    if ([service.UUID isEqual:[CBUUID UUIDWithString:BatteryServiceUUID]]) {
+        if (error || !self.penIdentityVerified) return;
+        for (CBCharacteristic *value in service.characteristics) {
+            if (![value.UUID isEqual:[CBUUID UUIDWithString:BatteryLevelUUID]]) continue;
+            self.batteryLevel = value;
+            if (value.properties & CBCharacteristicPropertyRead) {
+                self.nextBatteryRead = NSProcessInfo.processInfo.systemUptime + 5;
+                [peripheral readValueForCharacteristic:value];
+            }
+            if (value.properties & (CBCharacteristicPropertyNotify | CBCharacteristicPropertyIndicate))
+                [peripheral setNotifyValue:YES forCharacteristic:value];
+            break;
+        }
+        return;
+    }
+#endif
     if ([service.UUID isEqual:[CBUUID UUIDWithString:@"180A"]]) {
         if (!error) for (CBCharacteristic *value in service.characteristics) {
             if ([value.UUID isEqual:[CBUUID UUIDWithString:@"2A50"]] &&
@@ -816,8 +888,27 @@ static NSData *hostAddress(void) {
         if (!self.lowLatencyRequests) [self requestPenLowLatency];
 #endif
         [self publishProIdentity];
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+        if (self.penIdentityVerified) {
+            for (CBService *service in peripheral.services) {
+                if (![service.UUID isEqual:[CBUUID UUIDWithString:BatteryServiceUUID]]) continue;
+                [peripheral discoverCharacteristics:@[[CBUUID UUIDWithString:BatteryLevelUUID]] forService:service];
+                break;
+            }
+        }
+#endif
         return;
     }
+#if defined(UKE_PEN_UNIFIED_BATTERY)
+    if (value == self.batteryLevel) {
+        const uint8_t *percent = value.value.bytes;
+        if (!error && value.value.length == 1 && percent[0] <= 100) {
+            self.bleBatteryPercent = percent[0];
+            [self refreshDockPower];
+        }
+        return;
+    }
+#endif
     if (value != self.notifications) return;
     static const uint8_t tickAck[] = {0xde, 0x00};
     if (!error && value.value.length == sizeof(tickAck) &&
