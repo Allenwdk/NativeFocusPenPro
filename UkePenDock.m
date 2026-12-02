@@ -8,6 +8,7 @@ enum {
     InductiveConnection = 4,
     InductivePairingTransport = 12,
     BLEPairingProtocol = 8,
+    InductivePencilProDeviceType = 1,
 };
 
 // 24A446 accessoryd exchanges two little-endian u16 fields followed by
@@ -164,8 +165,11 @@ enum {
                            @"VendorID": @0x0022, @"ProductID": @0x5081,
                            @"AccessoryDeviceUID": uid,
                            @"SupportedTypes": [NSData dataWithBytes:&supported length:sizeof(supported)]};
+    // With the default family and extended IDs, accessoryd publishes this
+    // device type as platform ID 1, which PencilPairingAngel maps to Pencil Pro.
     NSDictionary *properties = @{@"OOBPairingEarlyInfoBDADDR": address,
-                                  @"OOBPairingEarlyInfoSessionState": @1};
+                                  @"OOBPairingEarlyInfoSessionState": @1,
+                                  @"Inductive_DeviceType": @(InductivePencilProDeviceType)};
     [self.server createConnectionWithType:InductiveConnection andIdentifier:nil withReply:^(BOOL ok, NSString *connection) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (owner.generation != generation) return;
